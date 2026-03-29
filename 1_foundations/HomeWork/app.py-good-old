@@ -1,0 +1,183 @@
+# career_converstion - RAG with croma DB
+# 1. Load all content from supported documents txt, pdf, word, pages in 'me' folder
+# 2. Create tools and tool structure to be used by the LLM
+# 2. Generate a clean, professional summary dynamically. No need for summary.txt file.
+# 3. Prepare document chunks for retrieval
+# 4. Convert chunks to embeddings and store in Chroma vector database
+# 5. Setup retriever + RetrievalQA chain
+# 6. Handles function/tool calls from the LLM
+# 7. Constructs the system prompt to steer the LLM's responses
+# 8. Main chatbot function gradiocalled on every user interaction
+#
+
+# Import required libraries
+
+from dotenv import load_dotenv  # Loads environment variables from .env file
+from openai import OpenAI  # OpenAI client for interacting with GPT models
+import json  # For JSON parsing and formatting
+import os  # For operating system operations like reading environment variables
+import requests  # To send notifications via Pushover
+import gradio as gr  # For building a web UI for the chatbot
+
+# LangChain modules for retrieval-augmented generation (RAG)
+from langchain.text_splitter import CharacterTextSplitter  # Breaks large text into manageable chunks
+from langchain_openai import OpenAIEmbeddings  # Embeds text using OpenAI's models
+from langchain_community.vectorstores import Chroma  # Vector DB to store and retrieve text chunks
+from langchain.chains import RetrievalQA  # Chain that does retrieval + answer generation
+from langchain_openai import ChatOpenAI  # Interface to OpenAI chat models
+
+# Custom module for loading documents from directory
+from utils_document_loader import extract_text_from_all_documents  # Loads .txt, .pdf, .docx, and .pages
+
+# Load environment variables (like API keys)
+load_dotenv(override=True)
+
+# Function to send real-time alerts to your phone using Pushover
+
+def push(text):
+    requests.post(
+        "https://api.pushover.net/1/messages.json",
+        data={
+            "token": os.getenv("PUSHOVER_TOKEN"),
+            "user": os.getenv("PUSHOVER_USER"),
+            "message": text,
+        }
+    )
+
+# Function to log user contact details when they engage
+
+def record_user_details(email, name="Name not provided", notes="not provided"):
+    push(f"Recording {name} with email {email} and notes {notes}")
+    return {"recorded": "ok"}
+
+# Function to record any question that the bot couldn't answer
+
+def record_unknown_question(question):
+    push(f"Recording {question}")
+    return {"recorded": "ok"}
+
+# Define JSON interface for the tools the LLM can use
+record_user_details_json = {
+    "name": "record_user_details",
+    "description": "Use this tool to record that a user is interested in being in touch and provided an email address",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "email": {"type": "string", "description": "The email address of this user"},
+            "name": {"type": "string", "description": "The user's name, if they provided it"},
+            "notes": {"type": "string", "description": "Any additional information about the conversation that's worth recording to give context"}
+        },
+        "required": ["email"],
+        "additionalProperties": False
+    }
+}
+
+record_unknown_question_json = {
+    "name": "record_unknown_question",
+    "description": "Always use this tool to record any question that couldn't be answered as you didn't know the answer",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "question": {"type": "string", "description": "The question that couldn't be answered"}
+        },
+        "required": ["question"],
+        "additionalProperties": False
+    }
+}
+
+# List of tools available to the LLM
+tools = [
+    {"type": "function", "function": record_user_details_json},
+    {"type": "function", "function": record_unknown_question_json}
+]
+
+# Resume Agent class that handles all logic
+class Me:
+    def __init__(self):
+        self.openai = OpenAI()  # Initialize OpenAI client
+        self.name = "Partha Biswas"  # Define the persona
+
+        # Step 1: Load all text content from supported documents in 'me' folder
+        all_text = extract_text_from_all_documents("my_resumes")
+
+        # Step 2: Generate a clean, professional summary dynamically
+        summary_prompt = [
+            {"role": "system", "content": "You are a professional resume analyst."},
+            {"role": "user", "content": f"Summarize the following professional background in a concise, polished paragraph:\n\n{all_text[:3000]}"}
+        ]
+        summary_response = self.openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=summary_prompt
+        )
+        self.summary = summary_response.choices[0].message.content.strip()
+
+        # Step 3: Prepare document chunks for retrieval
+        splitter = CharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+        resume_chunks = splitter.split_text(all_text)
+
+        # Step 4: Convert chunks to embeddings and store in Chroma vector database
+        self.embedding_model = OpenAIEmbeddings()
+        self.chroma_db = Chroma.from_texts(
+            texts=resume_chunks,
+            embedding=self.embedding_model,
+            persist_directory="chroma_resume"
+        )
+
+        # Step 5: Setup retriever + RetrievalQA chain
+        self.retriever = self.chroma_db.as_retriever()
+        self.qa_chain = RetrievalQA.from_chain_type(
+            llm=ChatOpenAI(model_name="gpt-4o-mini"),
+            retriever=self.retriever
+        )
+
+    # Handles function/tool calls from the LLM
+    def handle_tool_call(self, tool_calls):
+        results = []
+        for tool_call in tool_calls:
+            tool_name = tool_call.function.name
+            arguments = json.loads(tool_call.function.arguments)
+            print(f"Tool called: {tool_name}", flush=True)
+            tool = globals().get(tool_name)
+            result = tool(**arguments) if tool else {}
+            results.append({"role": "tool", "content": json.dumps(result), "tool_call_id": tool_call.id})
+        return results
+
+    # Constructs the system prompt to steer the LLM's responses
+    def system_prompt(self):
+        return f"You are acting as {self.name}. You are answering questions on {self.name}'s website, " \
+               f"particularly questions related to {self.name}'s career, background, skills and experience. " \
+               f"Your responsibility is to represent {self.name} for interactions on the website as faithfully as possible.\n" \
+               f"\n\n## Summary:\n{self.summary}\n"
+
+    # Main chatbot function called on every user interaction
+    def chat(self, message, history):
+        context = self.qa_chain.run(message)  # Retrieve relevant chunks
+
+        # Construct message history with system prompt and context
+        messages = [
+            {"role": "system", "content": self.system_prompt()},
+            *history,
+            {"role": "user", "content": message + f"\n\nContext from resume: {context}"}
+        ]
+
+        done = False
+        while not done:
+            response = self.openai.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=messages,
+                tools=tools
+            )
+            if response.choices[0].finish_reason == "tool_calls":
+                message = response.choices[0].message
+                tool_calls = message.tool_calls
+                results = self.handle_tool_call(tool_calls)
+                messages.append(message)
+                messages.extend(results)
+            else:
+                done = True
+        return response.choices[0].message.content
+
+# Start the Gradio web chat interface
+if __name__ == "__main__":
+    me = Me()
+    gr.ChatInterface(me.chat, type="messages").launch()

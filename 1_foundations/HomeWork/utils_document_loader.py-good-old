@@ -1,0 +1,52 @@
+# Utility function to load all text from supported documents in 'me' directory
+# Supported formats: .txt, .pdf, .docx, .pages
+
+import os
+from pypdf import PdfReader  # For extracting text from PDF files
+from docx import Document  # For reading Microsoft Word .docx files
+import subprocess  # For extracting metadata (like text) from .pages files on macOS
+
+def extract_text_from_all_documents(directory="me"):
+    all_text = ""  # This will hold the combined text from all files
+
+    for filename in os.listdir(directory):
+        filepath = os.path.join(directory, filename)  # Full path to the file
+
+        # Handle .txt files
+        if filename.endswith(".txt"):
+            with open(filepath, "r", encoding="utf-8") as f:
+                all_text += f.read() + "\n"
+
+        # Handle .pdf files using PyPDF
+        elif filename.endswith(".pdf"):
+            try:
+                reader = PdfReader(filepath)
+                for page in reader.pages:
+                    text = page.extract_text()
+                    if text:
+                        all_text += text + "\n"
+            except Exception as e:
+                print(f"Error reading PDF {filename}: {e}")
+
+        # Handle .docx files using python-docx
+        elif filename.endswith(".docx"):
+            try:
+                doc = Document(filepath)
+                for para in doc.paragraphs:
+                    all_text += para.text + "\n"
+            except Exception as e:
+                print(f"Error reading DOCX {filename}: {e}")
+
+        # Handle .pages files using macOS 'mdls' (QuickLook metadata)
+        elif filename.endswith(".pages"):
+            try:
+                output = subprocess.check_output([
+                    "mdls", "-name", "kMDItemTextContent", filepath
+                ], stderr=subprocess.DEVNULL).decode("utf-8")
+                if "=" in output:
+                    text_content = output.split("=", 1)[1].strip().strip('"')
+                    all_text += text_content + "\n"
+            except Exception as e:
+                print(f"Error reading Pages file {filename}: {e}")
+
+    return all_text

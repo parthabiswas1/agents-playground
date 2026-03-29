@@ -34,6 +34,7 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "python-hue-v2>=2.2.1",
     "requests>=2.32.3",
+    "seaborn>=0.13.2",
     "semantic-kernel>=1.25.0",
     "sendgrid>=6.11.0",
     "setuptools>=78.1.0",
